@@ -11,16 +11,26 @@ public final class MagmaWorldMachinesPlugin extends JavaPlugin {
 
     private MachineKeys keys;
     private ItemFactory itemFactory;
+    private MachineManager machineManager;
 
     @Override
     public void onEnable() {
         this.keys = new MachineKeys(this);
         this.itemFactory = new ItemFactory(keys);
+        this.machineManager = new MachineManager(this);
+        this.machineManager.load();
+
+        getServer().getPluginManager().registerEvents(
+                new MachineBlockListener(keys, itemFactory, machineManager), this
+        );
         getLogger().info("MagmaWorldMachines включен.");
     }
 
     @Override
     public void onDisable() {
+        if (this.machineManager != null) {
+            this.machineManager.save();
+        }
         getLogger().info("MagmaWorldMachines выключен.");
     }
 
