@@ -1,0 +1,14 @@
+name: MagmaWorldMachines
+version: 0.1.0-SNAPSHOT
+main: ru.magmaworld.machines.MagmaWorldMachinesPlugin
+api-version: '1.21'
+folia-supported: false
+commands:
+  mwmachine:
+    description: Выдача предметов MagmaWorldMachines
+    usage: /mwmachine give <игрок> <damager|chunkloader>
+    permission: magmaworld.machines.admin
+permissions:
+  magmaworld.machines.admin:
+    default: op
+    
