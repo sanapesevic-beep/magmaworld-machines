@@ -9,150 +9,113 @@ import org.bukkit.entity.LivingEntity;
 import org.bukkit.entity.Player;
 import org.bukkit.inventory.ItemStack;
 import org.bukkit.inventory.meta.Damageable;
-import org.bukkit.inventory.meta.ItemMeta;
-import org.bukkit.scheduler.BukkitRunnable;
+import org.bukkit.plugin.java.JavaPlugin;
 
-public final class MachineTask extends BukkitRunnable {
+public final class MachineTask implements Runnable {
 
-    private final MagmaWorldMachinesPlugin plugin;
+    private final JavaPlugin plugin;
     private final MachineManager manager;
-    private int tickCounter = 0;
+    private long tickSeconds = 0;
 
-    public MachineTask(MagmaWorldMachinesPlugin plugin, MachineManager manager) {
+    public MachineTask(JavaPlugin plugin, MachineManager manager) {
         this.plugin = plugin;
         this.manager = manager;
     }
 
     @Override
     public void run() {
-        tickCounter++;
-        boolean attackTick = (tickCounter % 3 == 0);
+        tickSeconds++;
+        boolean damagerTick = (tickSeconds % 3 == 0);
+        boolean dirty = false;
 
         for (MachineData data : manager.getAll()) {
             Location loc = data.toLocation();
-            if (loc == null) continue;
+            if (loc == null || loc.getWorld() == null) continue;
             World world = loc.getWorld();
-            if (world == null) continue;
-
-            int chunkX = loc.getBlockX() >> 4;
-            int chunkZ = loc.getBlockZ() >> 4;
-            Chunk chunk = world.getChunkAt(chunkX, chunkZ);
 
             if (data.getType() == MachineData.Type.CHUNKLOADER) {
-                handleChunkLoader(data, world, chunkX, chunkZ);
-            } else if (data.getType() == MachineData.Type.DAMAGER && attackTick) {
-                if (chunk.isLoaded()) {
-                    handleDamager(data, loc, world);
+                int cx = loc.getBlockX() >> 4;
+                int cz = loc.getBlockZ() >> 4;
+                Chunk chunk = world.getChunkAt(cx, cz);
+
+                if (data.isEnabled() && !data.isOverheated()) {
+                    if (!chunk.isForceLoaded()) {
+                        chunk.setForceLoaded(true);
+                    }
+                    chunk.addPluginChunkTicket(plugin);
+
+                    int rem = data.getRemainingSec() - 1;
+                    if (rem <= 0) {
+                        data.setRemainingSec(0);
+                        data.setOverheated(true);
+                        data.setEnabled(false);
+                        chunk.removePluginChunkTicket(plugin);
+                        chunk.setForceLoaded(false);
+                    } else {
+                        data.setRemainingSec(rem);
+                    }
+                    dirty = true;
+                } else {
+                    chunk.removePluginChunkTicket(plugin);
+                    if (chunk.isForceLoaded()) {
+                        chunk.setForceLoaded(false);
+                    }
+                }
+            } else if (data.getType() == MachineData.Type.DAMAGER && damagerTick) {
+                int cx = loc.getBlockX() >> 4;
+                int cz = loc.getBlockZ() >> 4;
+                if (!world.isChunkLoaded(cx, cz)) continue;
+
+                ItemStack sword = data.getSword();
+                if (sword == null || sword.getType().isAir()) continue;
+
+                double baseDamage = 9.0;
+                int sharpness = sword.getEnchantmentLevel(Enchantment.SHARPNESS);
+                double damage = baseDamage + (sharpness > 0 ? 1.25 * sharpness : 0.0);
+
+                int lootLevel = sword.getEnchantmentLevel(Enchantment.LOOTING);
+                int xpGain = 0;
+
+                Location center = loc.clone().add(0.5, 0.5, 0.5);
+                for (Entity entity : world.getNearbyEntities(center, 5.0, 4.0, 5.0)) {
+                    if (!(entity instanceof LivingEntity living) || entity instanceof Player) continue;
+                    if (living.isDead() || !living.isValid()) continue;
+
+                    double hpBefore = living.getHealth();
+                    living.setNoDamageTicks(0);
+                    living.damage(damage);
+
+                    if (living.isDead() || living.getHealth() <= 0.0) {
+                        xpGain += 6 + lootLevel * 2;
+                    } else if (living.getHealth() < hpBefore) {
+                        xpGain += 1;
+                    }
+                }
+
+                if (xpGain > 0) {
+                    int currentXp = data.getXp();
+                    int space = ItemFactory.MAX_DAMAGER_XP - currentXp;
+                    int added = Math.min(space, xpGain);
+                    if (added > 0) {
+                        data.setXp(currentXp + added);
+                        dirty = true;
+                    }
+
+                    if (sword.getEnchantmentLevel(Enchantment.MENDING) > 0 && sword.getItemMeta() instanceof Damageable dmgMeta) {
+                        int dmg = dmgMeta.getDamage();
+                        if (dmg > 0) {
+                            dmgMeta.setDamage(Math.max(0, dmg - Math.max(1, xpGain / 2)));
+                            sword.setItemMeta(dmgMeta);
+                            data.setSword(sword);
+                            dirty = true;
+                        }
+                    }
                 }
             }
         }
-    }
 
-    private void handleChunkLoader(MachineData data, World world, int chunkX, int chunkZ) {
-        if (data.isOverheated() || !data.isEnabled()) {
-            world.removePluginChunkTicket(chunkX, chunkZ, plugin);
-            return;
-        }
-
-        int remaining = data.getRemainingSec() - 1;
-        if (remaining <= 0) {
-            data.setRemainingSec(0);
-            data.setOverheated(true);
-            data.setEnabled(false);
-            world.removePluginChunkTicket(chunkX, chunkZ, plugin);
-            return;
-        }
-
-        data.setRemainingSec(remaining);
-        world.addPluginChunkTicket(chunkX, chunkZ, plugin);
-    }
-
-    private void handleDamager(MachineData data, Location loc, World world) {
-        ItemStack sword = data.getSword();
-        if (sword == null || sword.getType().isAir() || !sword.getType().name().endsWith("_SWORD")) {
-            return;
-        }
-
-        Location center = loc.clone().add(0.5, 0.5, 0.5);
-        double baseDamage = getBaseSwordDamage(sword);
-        int sharpness = sword.getEnchantmentLevel(Enchantment.SHARPNESS);
-        double damage = baseDamage + (sharpness > 0 ? 0.5 * sharpness + 0.5 : 0.0);
-
-        int looting = sword.getEnchantmentLevel(Enchantment.LOOTING);
-        int fireAspect = sword.getEnchantmentLevel(Enchantment.FIRE_ASPECT);
-        boolean hasMending = sword.getEnchantmentLevel(Enchantment.MENDING) > 0;
-
-        int hitCount = 0;
-        for (Entity entity : world.getNearbyEntities(center, 3.5, 2.5, 3.5)) {
-            if (!(entity instanceof LivingEntity living) || entity instanceof Player) {
-                continue;
-            }
-            if (living.isDead() || !living.isValid()) {
-                continue;
-            }
-
-            if (fireAspect > 0) {
-                living.setFireTicks(Math.max(living.getFireTicks(), fireAspect * 80));
-            }
-
-            living.damage(damage);
-            hitCount++;
-
-            if (living.isDead()) {
-                int xpGain = Math.max(5, 5 + looting * 3);
-                sword = applyXpAndMending(sword, xpGain, hasMending, data);
-            }
-        }
-
-        if (hitCount > 0) {
-            sword = applyDurabilityLoss(sword, hitCount);
-            data.setSword(sword);
+        if (dirty && tickSeconds % 10 == 0) {
+            manager.save();
         }
     }
-
-    private double getBaseSwordDamage(ItemStack sword) {
-        return switch (sword.getType()) {
-            case WOODEN_SWORD, GOLDEN_SWORD -> 4.0;
-            case STONE_SWORD -> 5.0;
-            case IRON_SWORD -> 6.0;
-            case DIAMOND_SWORD -> 7.0;
-            case NETHERITE_SWORD -> 8.0;
-            default -> 4.0;
-        };
-    }
-
-    private ItemStack applyXpAndMending(ItemStack sword, int xpGain, boolean hasMending, MachineData data) {
-        int remainingXp = xpGain;
-        if (hasMending && sword.getItemMeta() instanceof Damageable dmgMeta && dmgMeta.getDamage() > 0) {
-            int repairAmount = Math.min(dmgMeta.getDamage(), remainingXp * 2);
-            dmgMeta.setDamage(Math.max(0, dmgMeta.getDamage() - repairAmount));
-            sword.setItemMeta(dmgMeta);
-            remainingXp = Math.max(0, remainingXp - (repairAmount + 1) / 2);
-        }
-        data.setXp(data.getXp() + remainingXp);
-        return sword;
-    }
-
-    private ItemStack applyDurabilityLoss(ItemStack sword, int hits) {
-        ItemMeta meta = sword.getItemMeta();
-        if (!(meta instanceof Damageable dmgMeta)) {
-            return sword;
-        }
-        int unbreaking = sword.getEnchantmentLevel(Enchantment.UNBREAKING);
-        int lost = 0;
-        for (int i = 0; i < hits; i++) {
-            if (unbreaking == 0 || Math.random() < (1.0 / (unbreaking + 1))) {
-                lost++;
-            }
-        }
-        int maxDurability = sword.getType().getMaxDurability();
-        int nextDamage = dmgMeta.getDamage() + lost;
-        if (nextDamage >= maxDurability) {
-            return null;
-        }
-        dmgMeta.setDamage(nextDamage);
-        sword.setItemMeta(dmgMeta);
-        return sword;
-    }
-              }
-                  
+}
